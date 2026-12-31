@@ -1,0 +1,163 @@
+name: Build Apps Matrix (apps.json)
+
+on:
+  workflow_dispatch:
+    inputs:
+      apps:
+        description: "Comma-separated app IDs from apps.json, 'all' for every entry, or empty for enabled apps"
+        required: false
+        default: ""
+        type: string
+      publish_release:
+        description: "Publish all built .deb packages together to GitHub Releases"
+        required: false
+        default: true
+        type: boolean
+      release_tag:
+        description: "Optional custom Release tag (empty = auto batch-<YYYYMMDD-HHMM>)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    name: Resolve apps.json
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.resolve.outputs.matrix }}
+      count: ${{ steps.resolve.outputs.count }}
+
+    steps:
+      - name: Checkout builder
+        uses: actions/checkout@v4
+
+      - name: Resolve target apps
+        id: resolve
+        env:
+          APPS_FILTER: ${{ inputs.apps }}
+        run: |
+          python3 scripts/resolve_matrix.py --manifest apps.json
+
+  build:
+    name: Build ${{ matrix.name }}
+    needs: resolve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.resolve.outputs.matrix) }}
+
+    steps:
+      - name: Checkout builder
+        uses: actions/checkout@v4
+
+      - name: Cache CardputerZero BSP archive
+        if: ${{ matrix.bsp_version != 'none' }}
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/cp0-bsp
+          key: cp0-bsp-v1-${{ runner.os }}-${{ matrix.bsp_version }}
+
+      - name: Build ${{ matrix.name }}
+        env:
+          APP_ID: ${{ matrix.id }}
+          APP_DISPLAY_NAME: ${{ matrix.name }}
+          REPO_URL: ${{ matrix.repo_url }}
+          REPO_REF: ${{ matrix.ref }}
+          SUBDIR: ${{ matrix.subdir }}
+          BUILD_MODE: ${{ matrix.build_mode }}
+          BSP_VERSION: ${{ matrix.bsp_version }}
+          EXTRA_APT_PACKAGES: ${{ matrix.extra_apt_packages }}
+          CMAKE_ARGS: ${{ matrix.cmake_args }}
+          CUSTOM_COMMAND: ${{ matrix.custom_command }}
+          CUSTOM_REPO_TOKEN: ${{ secrets.CUSTOM_REPO_TOKEN }}
+          WORK_ROOT: ${{ runner.temp }}/cp0-work
+          OUT_DIR: ${{ github.workspace }}/out/${{ matrix.id }}
+        run: |
+          export BSP_CACHE_DIR="${HOME}/.cache/cp0-bsp"
+          chmod +x scripts/build_app.sh scripts/pack_meta_env.sh
+          ./scripts/build_app.sh
+
+      - name: Publish Step Summary
+        if: always()
+        env:
+          APP_ID: ${{ matrix.id }}
+        run: |
+          if [ -f "out/${APP_ID}/build-summary.md" ]; then
+            cat "out/${APP_ID}/build-summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cp0-app-${{ matrix.id }}
+          path: out/${{ matrix.id }}/*
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Publish Batch Release
+    needs: build
+    if: ${{ always() && inputs.publish_release && needs.build.result != 'cancelled' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download all app artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: cp0-app-*
+          path: downloaded
+
+      - name: Collect and Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CUSTOM_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          NOTES="release-notes.md"
+          BUILD_DATE="$(date -u '+%Y%m%d-%H%M')"
+          TAG="${CUSTOM_TAG:-batch-${BUILD_DATE}}"
+
+          {
+            echo "# CardputerZero Batch Build (${BUILD_DATE} UTC)"
+            echo ""
+          } > "$NOTES"
+
+          shopt -s nullglob
+          for dir in downloaded/cp0-app-*; do
+            if [ -f "$dir/build-summary.md" ]; then
+              cat "$dir/build-summary.md" >> "$NOTES"
+              echo "" >> "$NOTES"
+              echo "---" >> "$NOTES"
+              echo "" >> "$NOTES"
+            fi
+            for f in "$dir"/*; do
+              bn="$(basename "$f")"
+              [[ "$bn" == "build-summary.md" || "$bn" == "build-meta.json" || "$bn" == "SHA256SUMS.txt" ]] && continue
+              [[ -f "$f" ]] && cp -f "$f" "release-assets/$bn"
+            done
+          done
+
+          FILES=(release-assets/*)
+          if [ "${#FILES[@]}" -eq 0 ]; then
+            echo "ERROR: No artifacts produced by matrix jobs." >&2
+            exit 1
+          fi
+
+          (cd release-assets && sha256sum * > SHA256SUMS.txt)
+          FILES=(release-assets/*)
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${FILES[@]}" --clobber
+          else
+            gh release create "$TAG" "${FILES[@]}" \
+              --title "CardputerZero Batch Build (${BUILD_DATE})" \
+              --notes-file "$NOTES"
+          fi

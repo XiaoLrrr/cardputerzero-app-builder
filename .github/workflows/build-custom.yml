@@ -1,0 +1,169 @@
+name: Build Custom CardputerZero App
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo_url:
+        description: "Custom Git repo URL or GitHub owner/repo (e.g. CardputerZero/Cap-LoRa-1262-GPS)"
+        required: true
+        default: "https://github.com/CardputerZero/Cap-LoRa-1262-GPS"
+        type: string
+      ref:
+        description: "Branch, tag, or commit SHA (leave empty for default branch)"
+        required: false
+        default: ""
+        type: string
+      subdir:
+        description: "Optional subdirectory inside the repo (for monorepos)"
+        required: false
+        default: ""
+        type: string
+      build_mode:
+        description: "Build strategy (auto detects docker-deb / deb-script / cmake-preset / meta-env)"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - docker-deb
+          - deb-script
+          - cmake-preset
+          - meta-env
+          - custom
+      bsp_version:
+        description: "CardputerZero BSP version (e.g. v0.0.4, v0.0.7, or none to skip)"
+        required: false
+        default: "v0.0.4"
+        type: string
+      extra_apt_packages:
+        description: "Optional space-separated extra apt packages (supports :arm64)"
+        required: false
+        default: ""
+        type: string
+      cmake_args:
+        description: "Optional extra CMake args (for cmake-preset / package_deb.sh)"
+        required: false
+        default: ""
+        type: string
+      custom_command:
+        description: "Custom shell build command (required only when build_mode=custom)"
+        required: false
+        default: ""
+        type: string
+      publish_release:
+        description: "Publish built .deb package(s) to GitHub Releases"
+        required: false
+        default: true
+        type: boolean
+      release_tag:
+        description: "Optional custom Release tag (empty = auto <repo>-<sha>-<date>)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ARM64 .deb
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      repo_slug: ${{ steps.build.outputs.repo_slug }}
+      commit_short: ${{ steps.build.outputs.commit_short }}
+      build_mode: ${{ steps.build.outputs.build_mode }}
+      build_date: ${{ steps.build.outputs.build_date }}
+
+    steps:
+      - name: Checkout builder
+        uses: actions/checkout@v4
+
+      - name: Cache CardputerZero BSP archive
+        if: ${{ (inputs.bsp_version || 'v0.0.4') != 'none' }}
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/cp0-bsp
+          key: cp0-bsp-v1-${{ runner.os }}-${{ inputs.bsp_version || 'v0.0.4' }}
+
+      - name: Build custom repository
+        id: build
+        env:
+          REPO_URL: ${{ inputs.repo_url }}
+          REPO_REF: ${{ inputs.ref }}
+          SUBDIR: ${{ inputs.subdir }}
+          BUILD_MODE: ${{ inputs.build_mode }}
+          BSP_VERSION: ${{ inputs.bsp_version }}
+          EXTRA_APT_PACKAGES: ${{ inputs.extra_apt_packages }}
+          CMAKE_ARGS: ${{ inputs.cmake_args }}
+          CUSTOM_COMMAND: ${{ inputs.custom_command }}
+          CUSTOM_REPO_TOKEN: ${{ secrets.CUSTOM_REPO_TOKEN }}
+          WORK_ROOT: ${{ runner.temp }}/cp0-work
+          OUT_DIR: ${{ github.workspace }}/out
+        run: |
+          export BSP_CACHE_DIR="${HOME}/.cache/cp0-bsp"
+          chmod +x scripts/build_app.sh scripts/pack_meta_env.sh
+          ./scripts/build_app.sh
+
+      - name: Publish Step Summary
+        if: always()
+        run: |
+          if [ -f out/build-summary.md ]; then
+            cat out/build-summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cp0-${{ steps.build.outputs.repo_slug }}-${{ steps.build.outputs.commit_short }}
+          path: out/*
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: ${{ inputs.publish_release }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download Build Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: cp0-${{ needs.build.outputs.repo_slug }}-${{ needs.build.outputs.commit_short }}
+          path: release-assets
+
+      - name: Create or Update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REPO_SLUG: ${{ needs.build.outputs.repo_slug }}
+          COMMIT_SHORT: ${{ needs.build.outputs.commit_short }}
+          BUILD_DATE: ${{ needs.build.outputs.build_date }}
+          CUSTOM_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          TAG="${CUSTOM_TAG:-${REPO_SLUG}-${COMMIT_SHORT}-${BUILD_DATE}}"
+          TITLE="${REPO_SLUG} (${COMMIT_SHORT} / ${BUILD_DATE})"
+
+          FILES=()
+          for f in release-assets/*; do
+            bn="$(basename "$f")"
+            [[ "$bn" == "build-summary.md" || "$bn" == "build-meta.json" ]] && continue
+            [[ -f "$f" ]] && FILES+=("$f")
+          done
+
+          if [ "${#FILES[@]}" -eq 0 ]; then
+            echo "ERROR: No release files found." >&2
+            exit 1
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${FILES[@]}" --clobber
+          else
+            gh release create "$TAG" "${FILES[@]}" \
+              --title "$TITLE" \
+              --notes-file release-assets/build-summary.md
+          fi
