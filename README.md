@@ -23,7 +23,7 @@
 │   ├── deploy.sh               # SSH / ADB 一键安装、从 Release 拉包安装、卸载与 APPLaunch 日志查看
 │   └── resolve_matrix.py       # apps.json 解析与过滤脚本
 ├── templates/
-│   └── ext-test-app/           # 硬件外设测试最小骨架（纯 C11 零依赖：I2C 扫描 / SPI / UART / 电源探测）
+│   └── ext-test-app/           # HAT 14P 全功能硬件测试模板（纯 C11：5V 开关 / USB-Mux / GPIO22·23·26 / I2C1 / SPI0 / UART）
 ├── .gitattributes              # 强制 LF 换行符，防止 Windows 编辑破坏脚本
 └── README.md
 ```
@@ -125,12 +125,17 @@ SKIP_APT_INSTALL=1 \
 
 ---
 
-## 硬件外设测试模板（`templates/ext-test-app/`）
+## HAT 14P 硬件外设测试模板（`templates/ext-test-app/`）
 
-如需为 CardputerZero 外设或扩展模块快速编写调试程序，可直接复制 [`templates/ext-test-app/`](templates/ext-test-app/README.md)：
-- 纯 C11 零外部依赖，5 秒交叉编译完成，体积极小（< 40 KB）；
-- 自动识别 `fb_st7789v` 小屏（`320×170`）与非抢占式键盘事件，底部 `4~8` 导航严格对齐 `CP0_keys.md`；
-- 开箱自带 **I2C 总线扫描（`0x08..0x77`）**、**SPI 探测**、**UART (`/dev/ttyS0`) 抓包** 与 **电源/`ext_5v_out`/电池状态检测**，可按需替换或扩充对应读写逻辑。
+如需为 CardputerZero HAT 14P 接口或扩展模块快速编写调试程序，可直接复制 [`templates/ext-test-app/`](templates/ext-test-app/README.md)：
+- 纯 C11 零外部依赖，交叉编译仅需 1 秒，体积极小（~14 KB `.deb`）；
+- 自动识别 `/dev/fb_lcd` / `panel-mipi-dbid` / `fb_st7789v` 小屏（`320×170`）与 `tca8418c` 非抢占式按键，底部 `4~8` 导航严格对齐 `CP0_keys.md`；
+- **完整覆盖 HAT 14P 全功能**：
+  - `4:PWR`：开关 `ext_5v_out`、切换 `ext_usb_gpio_fun`（GPIO ↔ USB）并实时枚举板载 Hub 下的外部 USB 设备；
+  - `5:GPIO`：通过 `/dev/gpiochip0` 读取并逐脚输出翻转 `GPIO22 / GPIO23 / GPIO26`；
+  - `6:I2C`：扫描 `/dev/i2c-1` 并自动区分板载芯片与 HAT 外部新发现地址；
+  - `7:SPI`：对 `/dev/spidev0.1`（CS1=GPIO7）执行 MOSI↔MISO 环回 PASS/FAIL 判定与 Mode/时钟切换；
+  - `8:UART`：对 `/dev/ttyS0` 执行主动 TX↔RX 环回 PASS/FAIL 判定、波特率切换与被动抓包。
 
 ---
 

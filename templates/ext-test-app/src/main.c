@@ -1,26 +1,32 @@
 /*
- * CardputerZero Hardware Peripheral Test Harness (Template)
+ * CardputerZero HAT 14P Full-Function Hardware Test Harness (cp0-ext-test)
  *
- * Zero-dependency C11 diagnostic app for testing CardputerZero
- * expansions (Cap / Grove / EXT.HAT):
- *   - Auto-detects ST7789V LCD framebuffer (/proc/fb -> fb_st7789v, 320x170)
- *   - Non-grabbing Linux evdev keyboard reader (4-8 nav bar, F/Z/X/C arrows, ESC)
- *   - Tab [4] I2C : enumerates /dev/i2c-* and scans 0x08..0x77 active addresses
- *   - Tab [5] SPI : enumerates /dev/spidev* and runs a quick loopback/read probe
- *   - Tab [6] UART: enumerates /dev/ttyS0, ttyAMA*, ttyUSB*, ttyACM* & sniffs RX
- *   - Tab [7] PWR : inspects ext_5v_out, Grove 5V/mode sysfs, fbdev, battery
- *   - Key [8] / ESC: clean exit back to APPLaunch
- *
- * Copy this folder into your own repo, add your custom register/protocol tests
- * under the tab handlers, and build via XiaoLrrr/cardputerzero-app-builder!
+ * Zero-dependency C11 diagnostic application covering all CardputerZero
+ * HAT.PORT / EXT.HAT-USB (14-pin) interfaces per schematic V0.6.1:
+ *   - Display : auto-detects /dev/fb_lcd -> panel-mipi-dbid -> fb_st7789v (320x170)
+ *   - Input   : auto-detects tca8418c keypad via evdev (non-grabbing)
+ *   - [4] PWR : toggle HAT 5V (ext_5v_out), toggle EXT.HAT-USB mux
+ *               (ext_usb_gpio_fun), enumerate USB devices on Hub, battery/FB info
+ *   - [5] GPIO: inspect & toggle HAT GPIO22 / GPIO23 / GPIO26 via /dev/gpiochip0
+ *               (Linux GPIO v2 chardev ioctl), with USB-mux conflict awareness
+ *   - [6] I2C1: scan /dev/i2c-1 (0x08..0x77), distinguish onboard vs HAT external
+ *               chips and kernel-claimed (UU) addresses via SMBus probe
+ *   - [7] SPI0: test /dev/spidev0.1 (CS1) with active MOSI-MISO loopback PASS/FAIL,
+ *               JEDEC/ID probe, switchable SPI mode (0..3) and clock speed
+ *   - [8] UART: test /dev/ttyS0 with active TX-RX loopback PASS/FAIL, selectable
+ *               baud rate, and passive RX sniffer mode
+ *   - [ESC]   : clean exit back to APPLaunch (releases GPIO lines & restores screen)
  */
 
 #define _GNU_SOURCE
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/fb.h>
+#include <linux/gpio.h>
 #include <linux/i2c-dev.h>
+#include <linux/i2c.h>
 #include <linux/input.h>
 #include <linux/spi/spidev.h>
 #include <poll.h>
@@ -41,7 +47,6 @@
 #define SCREEN_W 320
 #define SCREEN_H 170
 
-/* RGB565 helpers */
 #define RGB565(r, g, b) ((uint16_t)((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | (((b) & 0xF8) >> 3)))
 
 #define COL_BG       RGB565(12, 16, 24)
@@ -55,8 +60,11 @@
 #define COL_WARN     RGB565(250, 204, 21)
 #define COL_ERR      RGB565(248, 113, 113)
 
-/* Official CP0_keys.md bottom nav button center X coordinates for keys 4..8 */
+/* Official CP0_keys.md bottom nav centers for physical keys 4..8 */
 static const int NAV_CENTER_X[5] = {49, 105, 161, 217, 273};
+
+/* CardputerZero HAT 14P GPIO pins on gpiochip0 */
+static const unsigned int HAT_GPIO_PINS[3] = {22, 23, 26};
 
 static volatile sig_atomic_t g_quit = 0;
 
@@ -66,7 +74,7 @@ static void on_signal(int sig) {
 }
 
 /* -------------------------------------------------------------------------
- * Compact 5x7 ASCII font (chars 32..126), stored as 5 column bytes (LSB=top)
+ * Compact 5x7 ASCII font (chars 32..126), 5 column bytes per glyph (LSB=top)
  * ------------------------------------------------------------------------- */
 static const uint8_t FONT5X7[95][5] = {
     {0x00,0x00,0x00,0x00,0x00}, {0x00,0x00,0x5F,0x00,0x00}, {0x00,0x07,0x00,0x07,0x00},
@@ -104,7 +112,49 @@ static const uint8_t FONT5X7[95][5] = {
 };
 
 /* -------------------------------------------------------------------------
- * Framebuffer backend (320x170 software canvas -> /dev/fbN)
+ * Small sysfs file helpers
+ * ------------------------------------------------------------------------- */
+static bool read_small_file(const char *path, char *out, size_t out_sz) {
+    FILE *fp = fopen(path, "r");
+    if (!fp) return false;
+    size_t n = fread(out, 1, out_sz - 1, fp);
+    fclose(fp);
+    out[n] = '\0';
+    while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r' || out[n - 1] == ' ')) {
+        out[--n] = '\0';
+    }
+    return true;
+}
+
+static int write_small_file(const char *path, const char *val) {
+    int fd = open(path, O_WRONLY);
+    if (fd < 0) return -errno;
+    ssize_t n = write(fd, val, strlen(val));
+    int err = (n < 0) ? -errno : 0;
+    close(fd);
+    return err;
+}
+
+static int read_led_brightness(const char *led_name) {
+    char path[128], buf[32];
+    snprintf(path, sizeof(path), "/sys/class/leds/%s/brightness", led_name);
+    if (!read_small_file(path, buf, sizeof(buf))) return -1;
+    return atoi(buf);
+}
+
+static int toggle_led_brightness(const char *led_name, int *new_val_out) {
+    int cur = read_led_brightness(led_name);
+    if (cur < 0) return -ENOENT;
+    int next = (cur == 0) ? 1 : 0;
+    char path[128];
+    snprintf(path, sizeof(path), "/sys/class/leds/%s/brightness", led_name);
+    int rc = write_small_file(path, next ? "1" : "0");
+    if (rc == 0 && new_val_out) *new_val_out = next;
+    return rc;
+}
+
+/* -------------------------------------------------------------------------
+ * Framebuffer backend (320x170 software canvas -> LCD fbdev)
  * ------------------------------------------------------------------------- */
 typedef struct {
     int fd;
@@ -125,13 +175,19 @@ static void detect_fb_device(char *out, size_t out_sz) {
         snprintf(out, out_sz, "%s", env);
         return;
     }
+    /* New CardputerZero images provide a stable /dev/fb_lcd symlink */
+    if (access("/dev/fb_lcd", R_OK | W_OK) == 0) {
+        snprintf(out, out_sz, "/dev/fb_lcd");
+        return;
+    }
     FILE *fp = fopen("/proc/fb", "r");
     if (fp) {
         char line[128];
         while (fgets(line, sizeof(line), fp)) {
             int idx = -1;
             char name[64] = {0};
-            if (sscanf(line, "%d %63s", &idx, name) == 2 && strstr(name, "st7789v")) {
+            if (sscanf(line, "%d %63s", &idx, name) == 2 &&
+                (strstr(name, "panel-mipi") || strstr(name, "st7789v"))) {
                 fclose(fp);
                 snprintf(out, out_sz, "/dev/fb%d", idx);
                 return;
@@ -266,7 +322,7 @@ static void gfx_draw_text_centered(FbDisplay *fb, int cx, int y, const char *tex
 }
 
 /* -------------------------------------------------------------------------
- * Linux evdev keyboard input (non-grabbing)
+ * Linux evdev keyboard input (non-grabbing, prefers tca8418c)
  * ------------------------------------------------------------------------- */
 static int open_keyboard_fd(void) {
     const char *preferred = getenv("CP0_KEYBOARD_DEVICE");
@@ -274,9 +330,24 @@ static int open_keyboard_fd(void) {
         int fd = open(preferred, O_RDONLY | O_NONBLOCK);
         if (fd >= 0) return fd;
     }
+
+    /* 1. Match CardputerZero onboard TCA8418 keypad by sysfs device name */
+    for (int i = 0; i < 16; ++i) {
+        char name_path[96], name[64];
+        snprintf(name_path, sizeof(name_path), "/sys/class/input/event%d/device/name", i);
+        if (read_small_file(name_path, name, sizeof(name)) && strstr(name, "tca8418")) {
+            char dev[64];
+            snprintf(dev, sizeof(dev), "/dev/input/event%d", i);
+            int fd = open(dev, O_RDONLY | O_NONBLOCK);
+            if (fd >= 0) return fd;
+        }
+    }
+
+    /* 2. Legacy by-path link */
     int fd = open("/dev/input/by-path/platform-3f804000.i2c-event", O_RDONLY | O_NONBLOCK);
     if (fd >= 0) return fd;
 
+    /* 3. Generic fallback: first event device advertising KEY_ENTER or KEY_ESC */
     for (int i = 0; i < 16; ++i) {
         char path[64];
         snprintf(path, sizeof(path), "/dev/input/event%d", i);
@@ -286,7 +357,6 @@ static int open_keyboard_fd(void) {
         if (ioctl(fd, EVIOCGBIT(0, sizeof(evbits)), evbits) >= 0 && (evbits[0] & (1UL << EV_KEY))) {
             unsigned long keybits[16] = {0};
             if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keybits)), keybits) >= 0) {
-                /* Require KEY_ENTER or KEY_ESC to skip power/headset buttons */
                 if ((keybits[KEY_ENTER / (8 * sizeof(unsigned long))] &
                      (1UL << (KEY_ENTER % (8 * sizeof(unsigned long))))) ||
                     (keybits[KEY_ESC / (8 * sizeof(unsigned long))] &
@@ -301,15 +371,45 @@ static int open_keyboard_fd(void) {
 }
 
 /* -------------------------------------------------------------------------
- * Hardware Extension Probes (I2C / SPI / UART / Power & Sysfs)
+ * Report buffer & shared interactive state
  * ------------------------------------------------------------------------- */
-#define MAX_LOG_LINES 32
+#define MAX_LOG_LINES 48
 typedef struct {
     char lines[MAX_LOG_LINES][64];
     uint16_t colors[MAX_LOG_LINES];
     int count;
     int scroll;
 } ReportBuf;
+
+typedef struct {
+    /* GPIO22, GPIO23, GPIO26 output handles (held open while driving output) */
+    int gpio_fd[3];
+    bool gpio_driving[3];
+    int gpio_drive_val[3];
+
+    /* I2C scan mode: 0 = read-byte safe, 1 = SMBus quick + read */
+    int i2c_mode;
+
+    /* SPI test parameters */
+    int spi_mode;       /* 0..3 */
+    int spi_speed_idx;  /* index into SPI_SPEEDS */
+
+    /* UART test parameters */
+    int uart_baud_idx;  /* index into UART_BAUDS */
+    bool uart_passive_only;
+
+    /* Last action status toast */
+    char status_msg[64];
+    uint16_t status_col;
+} TestState;
+
+static const uint32_t SPI_SPEEDS[] = {500000, 1000000, 4000000, 8000000};
+static const char *SPI_SPEED_LABELS[] = {"500kHz", "1MHz", "4MHz", "8MHz"};
+static const int SPI_SPEED_COUNT = 4;
+
+static const speed_t UART_SPEEDS[] = {B115200, B9600, B38400, B57600, B230400};
+static const char *UART_BAUD_LABELS[] = {"115200", "9600", "38400", "57600", "230400"};
+static const int UART_BAUD_COUNT = 5;
 
 static void report_clear(ReportBuf *r) {
     r->count = 0;
@@ -326,209 +426,515 @@ static void report_add(ReportBuf *r, uint16_t col, const char *fmt, ...) {
     r->count++;
 }
 
-static bool read_small_file(const char *path, char *out, size_t out_sz) {
-    FILE *fp = fopen(path, "r");
-    if (!fp) return false;
-    size_t n = fread(out, 1, out_sz - 1, fp);
-    fclose(fp);
-    out[n] = '\0';
-    while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r' || out[n - 1] == ' ')) {
-        out[--n] = '\0';
-    }
-    return true;
+static void set_status(TestState *st, uint16_t col, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(st->status_msg, sizeof(st->status_msg), fmt, ap);
+    va_end(ap);
+    st->status_col = col;
 }
 
-static void probe_i2c(ReportBuf *r) {
-    report_clear(r);
-    report_add(r, COL_ACCENT, "I2C Bus Scan (0x08..0x77) [Enter=Rescan]");
+/* -------------------------------------------------------------------------
+ * Tab 0 [4]: HAT 5V Power + EXT.HAT-USB Mux + USB Device Enumeration
+ * ------------------------------------------------------------------------- */
+static bool is_onboard_usb_id(const char *vid, const char *pid) {
+    if (strcasecmp(vid, "1d6b") == 0) return true; /* Linux root hub */
+    if (strcasecmp(vid, "05e3") == 0 && strcasecmp(pid, "0610") == 0) return true; /* Genesys Hub */
+    if (strcasecmp(vid, "0fe6") == 0 && strcasecmp(pid, "9900") == 0) return true; /* Onboard 10/100 LAN */
+    return false;
+}
 
-    DIR *dir = opendir("/dev");
-    if (!dir) {
-        report_add(r, COL_ERR, "Cannot open /dev: %s", strerror(errno));
-        return;
+static void probe_power_usb(ReportBuf *r, const FbDisplay *fb, const TestState *st) {
+    report_clear(r);
+    report_add(r, COL_ACCENT, "[1]5V [2]USB/GPIO [Enter]Scan");
+
+    int ext5v = read_led_brightness("ext_5v_out");
+    int usb_mux = read_led_brightness("ext_usb_gpio_fun");
+    int grove5v = read_led_brightness("grove_5v_out");
+
+    report_add(r, ext5v > 0 ? COL_OK : (ext5v == 0 ? COL_WARN : COL_MUTED),
+               "HAT 5V (ext_5v_out) : %s",
+               ext5v > 0 ? "ON (5V)" : (ext5v == 0 ? "OFF" : "N/A"));
+
+    report_add(r, usb_mux > 0 ? COL_ACCENT : (usb_mux == 0 ? COL_OK : COL_MUTED),
+               "EXT.HAT-USB Mux     : %s",
+               usb_mux > 0 ? "USB (D+/D-)" : (usb_mux == 0 ? "GPIO (23/26)" : "N/A"));
+
+    char soc[32];
+    if (read_small_file("/sys/class/power_supply/bq27220-0/capacity", soc, sizeof(soc)) ||
+        read_small_file("/sys/class/power_supply/BAT0/capacity", soc, sizeof(soc))) {
+        report_add(r, COL_TEXT, "Bat:%s%%  Grove5V:%s  FB:%s",
+                   soc, grove5v > 0 ? "ON" : "OFF", fb->dev_path);
+    } else {
+        report_add(r, COL_MUTED, "Grove5V:%s  FB:%s (%dx%d)",
+                   grove5v > 0 ? "ON" : "OFF", fb->dev_path, fb->width, fb->height);
     }
 
-    int buses_found = 0;
-    struct dirent *ent;
-    while ((ent = readdir(dir)) != NULL) {
-        if (strncmp(ent->d_name, "i2c-", 4) != 0) continue;
-        buses_found++;
-        char devpath[300];
-        snprintf(devpath, sizeof(devpath), "/dev/%s", ent->d_name);
-        int fd = open(devpath, O_RDWR);
-        if (fd < 0) {
-            report_add(r, COL_WARN, "%s: open err (%s)", devpath, strerror(errno));
-            continue;
-        }
-        char found_list[48] = {0};
-        int hits = 0;
-        for (int addr = 0x08; addr <= 0x77; ++addr) {
-            if (ioctl(fd, I2C_SLAVE, addr) < 0) continue;
-            uint8_t dummy = 0;
-            if (read(fd, &dummy, 1) >= 0) {
-                hits++;
-                char hex[8];
-                snprintf(hex, sizeof(hex), "%s%02X", hits > 1 ? " " : "", addr);
-                if (strlen(found_list) + strlen(hex) < sizeof(found_list) - 1) {
-                    strcat(found_list, hex);
-                }
+    /* Enumerate USB devices to verify EXT.HAT-USB enumeration */
+    DIR *dir = opendir("/sys/bus/usb/devices");
+    int ext_usb_cnt = 0;
+    int total_usb_cnt = 0;
+    if (dir) {
+        struct dirent *ent;
+        while ((ent = readdir(dir)) != NULL) {
+            if (ent->d_name[0] == '.' || strchr(ent->d_name, ':') != NULL) continue;
+            char vp[320], pp[320], prod_p[320];
+            char vid[16], pid[16], prod[40] = {0};
+            snprintf(vp, sizeof(vp), "/sys/bus/usb/devices/%s/idVendor", ent->d_name);
+            snprintf(pp, sizeof(pp), "/sys/bus/usb/devices/%s/idProduct", ent->d_name);
+            if (!read_small_file(vp, vid, sizeof(vid)) || !read_small_file(pp, pid, sizeof(pid))) {
+                continue;
+            }
+            total_usb_cnt++;
+            snprintf(prod_p, sizeof(prod_p), "/sys/bus/usb/devices/%s/product", ent->d_name);
+            if (!read_small_file(prod_p, prod, sizeof(prod))) {
+                snprintf(prod, sizeof(prod), "USB Device");
+            }
+            if (!is_onboard_usb_id(vid, pid)) {
+                ext_usb_cnt++;
+                report_add(r, COL_OK, "USB EXT %s %s:%s %.22s", ent->d_name, vid, pid, prod);
             }
         }
-        close(fd);
-        if (hits == 0) {
-            report_add(r, COL_MUTED, "%s: no ACK devices", ent->d_name);
-        } else {
-            report_add(r, COL_OK, "%s (%d): %s", ent->d_name, hits, found_list);
-        }
+        closedir(dir);
     }
-    closedir(dir);
-
-    if (buses_found == 0) {
-        report_add(r, COL_WARN, "No /dev/i2c-* nodes found.");
+    if (ext_usb_cnt == 0) {
+        report_add(r, COL_MUTED, "USB EXT: none (%d onboard dev)", total_usb_cnt);
     }
-    report_add(r, COL_MUTED, "Tip: Grove I2C mode uses i2c-1.");
+    if (st->status_msg[0]) {
+        report_add(r, st->status_col, "-> %s", st->status_msg);
+    }
 }
 
-static void probe_spi(ReportBuf *r) {
-    report_clear(r);
-    report_add(r, COL_ACCENT, "SPI Devices & Probe [Enter=Re-probe]");
+/* -------------------------------------------------------------------------
+ * Tab 1 [5]: HAT GPIO22 / GPIO23 / GPIO26 Input Read & Output Toggle
+ * ------------------------------------------------------------------------- */
+static void gpio_release_idx(TestState *st, int idx) {
+    if (idx < 0 || idx >= 3) return;
+    if (st->gpio_fd[idx] >= 0) {
+        close(st->gpio_fd[idx]);
+        st->gpio_fd[idx] = -1;
+    }
+    st->gpio_driving[idx] = false;
+}
 
-    DIR *dir = opendir("/dev");
-    if (!dir) {
-        report_add(r, COL_ERR, "Cannot open /dev");
+static void gpio_release_all(TestState *st) {
+    for (int i = 0; i < 3; ++i) gpio_release_idx(st, i);
+}
+
+static int gpio_read_input_level(unsigned int offset, bool *used_out, char *consumer_out, size_t csz) {
+    int chip = open("/dev/gpiochip0", O_RDONLY);
+    if (chip < 0) return -errno;
+
+    struct gpio_v2_line_info info;
+    memset(&info, 0, sizeof(info));
+    info.offset = offset;
+    if (ioctl(chip, GPIO_V2_GET_LINEINFO_IOCTL, &info) == 0) {
+        if (used_out) *used_out = (info.flags & GPIO_V2_LINE_FLAG_USED) != 0;
+        if (consumer_out && csz > 0) snprintf(consumer_out, csz, "%s", info.consumer);
+    }
+
+    struct gpio_v2_line_request req;
+    memset(&req, 0, sizeof(req));
+    req.offsets[0] = offset;
+    req.num_lines = 1;
+    req.config.flags = GPIO_V2_LINE_FLAG_INPUT;
+    snprintf(req.consumer, sizeof(req.consumer), "cp0-ext-test");
+
+    int rc = ioctl(chip, GPIO_V2_GET_LINE_IOCTL, &req);
+    close(chip);
+    if (rc < 0) return -errno;
+
+    struct gpio_v2_line_values vals;
+    memset(&vals, 0, sizeof(vals));
+    vals.mask = 1ULL;
+    rc = ioctl(req.fd, GPIO_V2_LINE_GET_VALUES_IOCTL, &vals);
+    int err = (rc < 0) ? -errno : (int)(vals.bits & 1ULL);
+    close(req.fd);
+    return err;
+}
+
+static int gpio_toggle_output(TestState *st, int idx) {
+    if (idx < 0 || idx >= 3) return -EINVAL;
+    unsigned int offset = HAT_GPIO_PINS[idx];
+    int next_val = st->gpio_driving[idx] ? (st->gpio_drive_val[idx] ? 0 : 1) : 1;
+
+    if (!st->gpio_driving[idx]) {
+        int chip = open("/dev/gpiochip0", O_RDONLY);
+        if (chip < 0) return -errno;
+
+        struct gpio_v2_line_request req;
+        memset(&req, 0, sizeof(req));
+        req.offsets[0] = offset;
+        req.num_lines = 1;
+        req.config.flags = GPIO_V2_LINE_FLAG_OUTPUT;
+        req.config.num_attrs = 1;
+        req.config.attrs[0].attr.id = GPIO_V2_LINE_ATTR_ID_OUTPUT_VALUES;
+        req.config.attrs[0].attr.values = (uint64_t)next_val;
+        req.config.attrs[0].mask = 1ULL;
+        snprintf(req.consumer, sizeof(req.consumer), "cp0-ext-test");
+
+        int rc = ioctl(chip, GPIO_V2_GET_LINE_IOCTL, &req);
+        close(chip);
+        if (rc < 0) return -errno;
+
+        st->gpio_fd[idx] = req.fd;
+        st->gpio_driving[idx] = true;
+        st->gpio_drive_val[idx] = next_val;
+        return 0;
+    }
+
+    struct gpio_v2_line_values vals;
+    memset(&vals, 0, sizeof(vals));
+    vals.mask = 1ULL;
+    vals.bits = (uint64_t)next_val;
+    if (ioctl(st->gpio_fd[idx], GPIO_V2_LINE_SET_VALUES_IOCTL, &vals) < 0) {
+        return -errno;
+    }
+    st->gpio_drive_val[idx] = next_val;
+    return 0;
+}
+
+static void probe_gpio(ReportBuf *r, TestState *st) {
+    report_clear(r);
+    report_add(r, COL_ACCENT, "[1]G22 [2]G23 [3]G26 [Enter]All-IN");
+
+    int usb_mux = read_led_brightness("ext_usb_gpio_fun");
+    if (usb_mux > 0) {
+        report_add(r, COL_WARN, "WARN: Mux=USB! G23/G26 are USB D+/D-");
+    } else {
+        report_add(r, COL_MUTED, "Mux=GPIO (G22, G23, G26 available)");
+    }
+
+    for (int i = 0; i < 3; ++i) {
+        unsigned int pin = HAT_GPIO_PINS[i];
+        if (st->gpio_driving[i]) {
+            report_add(r, st->gpio_drive_val[i] ? COL_OK : COL_ACCENT,
+                       "[%d] GPIO%u : OUT -> %s (held)",
+                       i + 1, pin, st->gpio_drive_val[i] ? "HIGH (3.3V)" : "LOW  (0V)");
+        } else {
+            bool used = false;
+            char cons[32] = {0};
+            int lvl = gpio_read_input_level(pin, &used, cons, sizeof(cons));
+            if (lvl >= 0) {
+                report_add(r, lvl ? COL_OK : COL_TEXT,
+                           "[%d] GPIO%u : IN  = %s",
+                           i + 1, pin, lvl ? "HIGH (1)" : "LOW  (0)");
+            } else if (used) {
+                report_add(r, COL_WARN, "[%d] GPIO%u : BUSY (%s)",
+                           i + 1, pin, cons[0] ? cons : "kernel");
+            } else {
+                report_add(r, COL_ERR, "[%d] GPIO%u : err (%s)",
+                           i + 1, pin, strerror(-lvl));
+            }
+        }
+    }
+
+    report_add(r, COL_MUTED, "Tip: Short G22-G23, toggle [1], check [2]");
+    if (st->status_msg[0]) {
+        report_add(r, st->status_col, "-> %s", st->status_msg);
+    }
+}
+
+/* -------------------------------------------------------------------------
+ * Tab 2 [6]: HAT I2C1 Scan (Onboard vs External HAT devices + UU detection)
+ * ------------------------------------------------------------------------- */
+static const char *onboard_i2c1_name(int addr) {
+    switch (addr) {
+        case 0x10: return "ES8389";
+        case 0x13: return "BMM150";
+        case 0x32: return "RTC";
+        case 0x34: return "KBD";
+        case 0x4F: return "M5IOE1";
+        case 0x55: return "BQ27220";
+        case 0x68: return "BMI270";
+        default:   return NULL;
+    }
+}
+
+static bool smbus_probe_addr(int fd, int mode) {
+    union i2c_smbus_data data;
+    struct i2c_smbus_ioctl_data args;
+    memset(&data, 0, sizeof(data));
+
+    if (mode == 1) {
+        /* SMBus Quick Write (skipped on known sensitive read-only ranges? safe on general scan) */
+        args.read_write = I2C_SMBUS_WRITE;
+        args.command = 0;
+        args.size = I2C_SMBUS_QUICK;
+        args.data = NULL;
+        if (ioctl(fd, I2C_SMBUS, &args) >= 0) return true;
+    }
+    /* SMBus Receive Byte */
+    args.read_write = I2C_SMBUS_READ;
+    args.command = 0;
+    args.size = I2C_SMBUS_BYTE;
+    args.data = &data;
+    if (ioctl(fd, I2C_SMBUS, &args) >= 0) return true;
+
+    /* Fallback 1-byte raw read */
+    uint8_t b = 0;
+    return read(fd, &b, 1) >= 0;
+}
+
+static void probe_i2c(ReportBuf *r, const TestState *st) {
+    report_clear(r);
+    report_add(r, COL_ACCENT, "I2C1 HAT Scan [Enter]Scan [1]Mode:%s",
+               st->i2c_mode ? "Q+R" : "Safe");
+
+    int fd = open("/dev/i2c-1", O_RDWR);
+    if (fd < 0) {
+        report_add(r, COL_ERR, "open(/dev/i2c-1) err: %s", strerror(errno));
         return;
     }
 
-    int found = 0;
-    struct dirent *ent;
-    while ((ent = readdir(dir)) != NULL) {
-        if (strncmp(ent->d_name, "spidev", 6) != 0) continue;
-        found++;
-        char devpath[300];
-        snprintf(devpath, sizeof(devpath), "/dev/%s", ent->d_name);
-        int fd = open(devpath, O_RDWR);
-        if (fd < 0) {
-            report_add(r, COL_WARN, "%s: open err (%s)", ent->d_name, strerror(errno));
+    char ext_list[64] = {0};
+    char drv_list[64] = {0};
+    char ob_list[64] = {0};
+    int ext_cnt = 0, drv_cnt = 0, ob_cnt = 0;
+
+    for (int addr = 0x08; addr <= 0x77; ++addr) {
+        const char *ob = onboard_i2c1_name(addr);
+        if (ioctl(fd, I2C_SLAVE, addr) < 0) {
+            if (errno == EBUSY) {
+                if (ob) {
+                    ob_cnt++;
+                    char tok[16];
+                    snprintf(tok, sizeof(tok), "%s%02X", ob_cnt > 1 ? " " : "", addr);
+                    if (strlen(ob_list) + strlen(tok) < sizeof(ob_list) - 1) strcat(ob_list, tok);
+                } else {
+                    drv_cnt++;
+                    char tok[16];
+                    snprintf(tok, sizeof(tok), "%s%02X*", drv_cnt > 1 ? " " : "", addr);
+                    if (strlen(drv_list) + strlen(tok) < sizeof(drv_list) - 1) strcat(drv_list, tok);
+                }
+            }
             continue;
         }
-        uint8_t mode = 0, bits = 8;
-        uint32_t speed = 1000000;
-        ioctl(fd, SPI_IOC_RD_MODE, &mode);
-        ioctl(fd, SPI_IOC_RD_BITS_PER_WORD, &bits);
-        ioctl(fd, SPI_IOC_RD_MAX_SPEED_HZ, &speed);
-
-        uint8_t tx[4] = {0x9F, 0x00, 0x00, 0x00};
-        uint8_t rx[4] = {0};
-        struct spi_ioc_transfer xfer = {
-            .tx_buf = (uintptr_t)tx,
-            .rx_buf = (uintptr_t)rx,
-            .len = sizeof(tx),
-            .speed_hz = 1000000,
-            .bits_per_word = 8,
-        };
-        int ret = ioctl(fd, SPI_IOC_MESSAGE(1), &xfer);
-        close(fd);
-
-        if (ret < 0) {
-            report_add(r, COL_WARN, "%s: xfer err (%s)", ent->d_name, strerror(errno));
-        } else {
-            report_add(r, COL_OK, "%s M%u RX:%02X %02X %02X %02X",
-                       ent->d_name, mode, rx[0], rx[1], rx[2], rx[3]);
+        if (smbus_probe_addr(fd, st->i2c_mode)) {
+            if (ob) {
+                ob_cnt++;
+                char tok[16];
+                snprintf(tok, sizeof(tok), "%s%02X", ob_cnt > 1 ? " " : "", addr);
+                if (strlen(ob_list) + strlen(tok) < sizeof(ob_list) - 1) strcat(ob_list, tok);
+            } else {
+                ext_cnt++;
+                char tok[16];
+                snprintf(tok, sizeof(tok), "%s0x%02X", ext_cnt > 1 ? " " : "", addr);
+                if (strlen(ext_list) + strlen(tok) < sizeof(ext_list) - 1) strcat(ext_list, tok);
+            }
         }
-    }
-    closedir(dir);
-
-    if (found == 0) {
-        report_add(r, COL_WARN, "No /dev/spidev* nodes found.");
-    }
-    report_add(r, COL_MUTED, "Tip: Short MOSI-MISO for loopback check.");
-}
-
-static void probe_uart(ReportBuf *r) {
-    report_clear(r);
-    report_add(r, COL_ACCENT, "UART Ports & /dev/ttyS0 RX [Enter=Sniff]");
-
-    static const char *CANDS[] = {
-        "/dev/ttyS0", "/dev/ttyAMA0", "/dev/ttyUSB0", "/dev/ttyACM0", NULL
-    };
-    int present = 0;
-    for (int i = 0; CANDS[i]; ++i) {
-        if (access(CANDS[i], F_OK) == 0) {
-            present++;
-            bool rw = (access(CANDS[i], R_OK | W_OK) == 0);
-            report_add(r, rw ? COL_OK : COL_WARN, "%s: %s",
-                       CANDS[i], rw ? "RW OK" : "exists (no RW perm)");
-        }
-    }
-    if (present == 0) {
-        report_add(r, COL_WARN, "No common UART nodes detected.");
-        return;
-    }
-
-    int fd = open("/dev/ttyS0", O_RDWR | O_NOCTTY | O_NONBLOCK);
-    if (fd < 0) {
-        report_add(r, COL_MUTED, "ttyS0 sniff skipped: %s", strerror(errno));
-        return;
-    }
-    struct termios tio;
-    if (tcgetattr(fd, &tio) == 0) {
-        cfmakeraw(&tio);
-        cfsetispeed(&tio, B115200);
-        cfsetospeed(&tio, B115200);
-        tcsetattr(fd, TCSANOW, &tio);
-    }
-
-    uint8_t buf[64] = {0};
-    int total = 0;
-    struct pollfd pfd = {.fd = fd, .events = POLLIN};
-    if (poll(&pfd, 1, 300) > 0 && (pfd.revents & POLLIN)) {
-        ssize_t n = read(fd, buf, sizeof(buf) - 1);
-        if (n > 0) total = (int)n;
     }
     close(fd);
 
-    if (total == 0) {
-        report_add(r, COL_MUTED, "ttyS0 @115200 (300ms): 0 bytes RX");
+    if (ext_cnt > 0) {
+        report_add(r, COL_OK, "HAT EXT (%d): %s", ext_cnt, ext_list);
     } else {
-        char preview[36] = {0};
-        int lim = total < 32 ? total : 32;
-        for (int i = 0; i < lim; ++i) {
-            preview[i] = (buf[i] >= 32 && buf[i] <= 126) ? (char)buf[i] : '.';
-        }
-        report_add(r, COL_OK, "ttyS0 RX %dB: %s", total, preview);
+        report_add(r, COL_WARN, "HAT EXT (0): none detected");
     }
+    if (drv_cnt > 0) {
+        report_add(r, COL_ACCENT, "Other UU(%d): %s", drv_cnt, drv_list);
+    }
+    report_add(r, COL_MUTED, "Onboard (%d): %s", ob_cnt, ob_cnt ? ob_list : "none");
+
+    int ext5v = read_led_brightness("ext_5v_out");
+    int grove_fun = read_led_brightness("grove_fun");
+    report_add(r, COL_MUTED, "HAT5V:%s  GroveMux:%s",
+               ext5v > 0 ? "ON" : "OFF", grove_fun > 0 ? "I2C1" : "UART");
+    report_add(r, COL_MUTED, "Onboard: 10 32 34 4F 55 68 (UU=driver)");
 }
 
-static void probe_power_sys(ReportBuf *r, const FbDisplay *fb) {
+/* -------------------------------------------------------------------------
+ * Tab 3 [7]: HAT SPI0 CS1 (/dev/spidev0.1) Active Loopback & Probe
+ * ------------------------------------------------------------------------- */
+static void probe_spi(ReportBuf *r, const TestState *st) {
     report_clear(r);
-    report_add(r, COL_ACCENT, "Power / Sysfs / Display [Enter=Refresh]");
-    report_add(r, COL_TEXT, "FB: %s (%dx%d %dbpp)", fb->dev_path, fb->width, fb->height, fb->bpp);
+    report_add(r, COL_ACCENT, "SPI0 [Enter]Test [1]M%d [2]%s",
+               st->spi_mode, SPI_SPEED_LABELS[st->spi_speed_idx]);
 
-    char val[64];
-    if (read_small_file("/sys/class/leds/ext_5v_out/brightness", val, sizeof(val))) {
-        report_add(r, strcmp(val, "0") != 0 ? COL_OK : COL_WARN, "Cap ext_5v_out: %s", val);
-    } else {
-        report_add(r, COL_MUTED, "Cap ext_5v_out: N/A");
+    const char *target = "/dev/spidev0.1";
+    if (access(target, F_OK) != 0) {
+        report_add(r, COL_ERR, "%s not found (HAT CS1=GPIO7)", target);
+        return;
     }
 
-    if (read_small_file("/sys/class/power_supply/bq27220-0/capacity", val, sizeof(val)) ||
-        read_small_file("/sys/class/power_supply/BAT0/capacity", val, sizeof(val))) {
-        report_add(r, COL_OK, "Battery SOC: %s%%", val);
-    } else {
-        report_add(r, COL_MUTED, "Battery SOC: N/A");
+    int fd = open(target, O_RDWR);
+    if (fd < 0) {
+        report_add(r, COL_ERR, "open(%s) err: %s", target, strerror(errno));
+        return;
     }
 
-    /* Inspect /proc/fb summary */
-    FILE *fp = fopen("/proc/fb", "r");
-    if (fp) {
-        char line[64];
-        while (fgets(line, sizeof(line), fp)) {
-            size_t len = strlen(line);
-            while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
-            report_add(r, COL_MUTED, "/proc/fb: %s", line);
+    uint8_t mode = (uint8_t)st->spi_mode;
+    uint8_t bits = 8;
+    uint32_t speed = SPI_SPEEDS[st->spi_speed_idx];
+    ioctl(fd, SPI_IOC_WR_MODE, &mode);
+    ioctl(fd, SPI_IOC_WR_BITS_PER_WORD, &bits);
+    ioctl(fd, SPI_IOC_WR_MAX_SPEED_HZ, &speed);
+
+    /* 1. Active 8-byte loopback pattern */
+    static const uint8_t TX_PAT[8] = {0xA5, 0x5A, 0xDE, 0xAD, 0xBE, 0xEF, 0x12, 0x34};
+    uint8_t rx_pat[8] = {0};
+    struct spi_ioc_transfer xfer = {
+        .tx_buf = (uintptr_t)TX_PAT,
+        .rx_buf = (uintptr_t)rx_pat,
+        .len = sizeof(TX_PAT),
+        .speed_hz = speed,
+        .bits_per_word = bits,
+    };
+    int ret = ioctl(fd, SPI_IOC_MESSAGE(1), &xfer);
+
+    /* 2. JEDEC/ID 4-byte probe (0x9F 00 00 00) */
+    uint8_t tx_id[4] = {0x9F, 0x00, 0x00, 0x00};
+    uint8_t rx_id[4] = {0};
+    struct spi_ioc_transfer xfer_id = {
+        .tx_buf = (uintptr_t)tx_id,
+        .rx_buf = (uintptr_t)rx_id,
+        .len = sizeof(tx_id),
+        .speed_hz = speed,
+        .bits_per_word = bits,
+    };
+    int ret_id = ioctl(fd, SPI_IOC_MESSAGE(1), &xfer_id);
+    close(fd);
+
+    if (ret < 0) {
+        report_add(r, COL_ERR, "SPI xfer failed: %s", strerror(errno));
+        return;
+    }
+
+    bool lb_ok = (memcmp(TX_PAT, rx_pat, sizeof(TX_PAT)) == 0);
+    bool all_zero = true, all_ff = true;
+    for (int i = 0; i < 8; ++i) {
+        if (rx_pat[i] != 0x00) all_zero = false;
+        if (rx_pat[i] != 0xFF) all_ff = false;
+    }
+
+    report_add(r, COL_TEXT, "Dev: %s (CS1=GPIO7)", target);
+    if (lb_ok) {
+        report_add(r, COL_OK, "MOSI-MISO LOOPBACK: PASS!");
+    } else if (all_zero) {
+        report_add(r, COL_WARN, "LOOPBACK: NO (RX all 0x00 / low)");
+    } else if (all_ff) {
+        report_add(r, COL_WARN, "LOOPBACK: NO (RX all 0xFF / pullup)");
+    } else {
+        report_add(r, COL_ACCENT, "SLAVE DATA DETECTED (non-loopback)");
+    }
+
+    report_add(r, COL_MUTED, "TX: A5 5A DE AD BE EF 12 34");
+    report_add(r, lb_ok ? COL_OK : COL_TEXT,
+               "RX: %02X %02X %02X %02X %02X %02X %02X %02X",
+               rx_pat[0], rx_pat[1], rx_pat[2], rx_pat[3],
+               rx_pat[4], rx_pat[5], rx_pat[6], rx_pat[7]);
+
+    if (ret_id >= 0) {
+        report_add(r, COL_TEXT, "0x9F Probe RX: %02X %02X %02X %02X",
+                   rx_id[0], rx_id[1], rx_id[2], rx_id[3]);
+    }
+    report_add(r, COL_MUTED, "Tip: Short HAT MOSI+MISO for PASS.");
+}
+
+/* -------------------------------------------------------------------------
+ * Tab 4 [8]: HAT UART (/dev/ttyS0) Active TX-RX Loopback & Passive Sniff
+ * ------------------------------------------------------------------------- */
+static void probe_uart(ReportBuf *r, const TestState *st) {
+    report_clear(r);
+    report_add(r, COL_ACCENT, "UART ttyS0 [Enter]LB [1]%s [2]Sniff",
+               UART_BAUD_LABELS[st->uart_baud_idx]);
+
+    const char *dev = "/dev/ttyS0";
+    if (access(dev, F_OK) != 0) {
+        report_add(r, COL_ERR, "%s not found", dev);
+        return;
+    }
+
+    int fd = open(dev, O_RDWR | O_NOCTTY | O_NONBLOCK);
+    if (fd < 0) {
+        report_add(r, COL_ERR, "open(%s) err: %s", dev, strerror(errno));
+        return;
+    }
+
+    struct termios tio;
+    if (tcgetattr(fd, &tio) == 0) {
+        cfmakeraw(&tio);
+        cfsetispeed(&tio, UART_SPEEDS[st->uart_baud_idx]);
+        cfsetospeed(&tio, UART_SPEEDS[st->uart_baud_idx]);
+        tio.c_cflag |= (CLOCAL | CREAD);
+        tio.c_cflag &= ~CRTSCTS;
+        tcsetattr(fd, TCSANOW, &tio);
+    }
+    tcflush(fd, TCIOFLUSH);
+
+    static const char TEST_FRAME[] = "CP0_HAT_UART_LB_OK\r\n";
+    if (!st->uart_passive_only) {
+        ssize_t wn = write(fd, TEST_FRAME, sizeof(TEST_FRAME) - 1);
+        tcdrain(fd);
+        if (wn < 0) {
+            report_add(r, COL_ERR, "TX write err: %s", strerror(errno));
+            close(fd);
+            return;
         }
-        fclose(fp);
     }
+
+    uint8_t buf[128] = {0};
+    int total = 0;
+    int wait_ms = st->uart_passive_only ? 450 : 250;
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+
+    while (total < (int)sizeof(buf) - 1) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        long elapsed = (now.tv_sec - t0.tv_sec) * 1000L + (now.tv_nsec - t0.tv_nsec) / 1000000L;
+        int remain = wait_ms - (int)elapsed;
+        if (remain <= 0) break;
+
+        struct pollfd pfd = {.fd = fd, .events = POLLIN};
+        if (poll(&pfd, 1, remain) > 0 && (pfd.revents & POLLIN)) {
+            ssize_t n = read(fd, buf + total, (size_t)((int)sizeof(buf) - 1 - total));
+            if (n > 0) {
+                total += (int)n;
+                if (!st->uart_passive_only && strstr((const char *)buf, "CP0_HAT_UART_LB_OK")) {
+                    break;
+                }
+            }
+        }
+    }
+    close(fd);
+
+    int grove_fun = read_led_brightness("grove_fun");
+    report_add(r, COL_MUTED, "Port:%s @%s 8N1 (Grove:%s)",
+               dev, UART_BAUD_LABELS[st->uart_baud_idx],
+               grove_fun > 0 ? "I2C" : "UART");
+
+    if (!st->uart_passive_only) {
+        if (total > 0 && strstr((const char *)buf, "CP0_HAT_UART_LB_OK") != NULL) {
+            report_add(r, COL_OK, "TX-RX LOOPBACK: PASS! (%d bytes)", total);
+        } else if (total == 0) {
+            report_add(r, COL_WARN, "LOOPBACK: NO RX (short TX-RX to test)");
+        } else {
+            report_add(r, COL_ACCENT, "RX %dB (mismatch / ext module data)", total);
+        }
+    } else {
+        report_add(r, total > 0 ? COL_OK : COL_WARN,
+                   "Passive Sniff (450ms): %d bytes RX", total);
+    }
+
+    if (total > 0) {
+        char ascii[44] = {0};
+        int lim = total < 40 ? total : 40;
+        for (int i = 0; i < lim; ++i) {
+            ascii[i] = (buf[i] >= 32 && buf[i] <= 126) ? (char)buf[i] : '.';
+        }
+        report_add(r, COL_TEXT, "ASCII: %s", ascii);
+
+        char hex[48] = {0};
+        int hlim = total < 10 ? total : 10;
+        for (int i = 0; i < hlim; ++i) {
+            char pair[4];
+            snprintf(pair, sizeof(pair), "%02X ", buf[i]);
+            strcat(hex, pair);
+        }
+        report_add(r, COL_MUTED, "HEX  : %s", hex);
+    }
+    report_add(r, COL_MUTED, "Tip: [ESC] exits cleanly to APPLaunch.");
 }
 
 /* -------------------------------------------------------------------------
@@ -539,11 +945,12 @@ static void render_ui(FbDisplay *fb, int active_tab, const ReportBuf *rep) {
 
     /* Top header */
     gfx_fill_rect(fb, 0, 0, SCREEN_W, 20, COL_HEADER);
-    gfx_draw_text(fb, 6, 6, "CP0 EXT TEST HARNESS", COL_ACCENT, 1);
-    const char *tab_names[4] = {"[I2C]", "[SPI]", "[UART]", "[PWR]"};
-    gfx_draw_text(fb, SCREEN_W - 46, 6, tab_names[active_tab], COL_OK, 1);
+    gfx_draw_text(fb, 6, 6, "CP0 HAT 14P TESTER", COL_ACCENT, 1);
+    const char *tab_tags[5] = {"PWR/USB", "GPIO", "I2C1", "SPI0", "UART"};
+    gfx_draw_text(fb, SCREEN_W - 96, 6, tab_tags[active_tab], COL_OK, 1);
+    gfx_draw_text(fb, SCREEN_W - 44, 6, "[ESC]", COL_WARN, 1);
 
-    /* Main report panel */
+    /* Report panel */
     gfx_fill_rect(fb, 4, 24, SCREEN_W - 8, 114, COL_PANEL);
     gfx_draw_rect(fb, 4, 24, SCREEN_W - 8, 114, COL_BORDER);
 
@@ -557,31 +964,92 @@ static void render_ui(FbDisplay *fb, int active_tab, const ReportBuf *rep) {
         gfx_draw_text(fb, 10, y, rep->lines[start + i], rep->colors[start + i], 1);
     }
 
-    /* Bottom nav bar aligned to physical keys 4..8 (CP0_keys.md) */
+    /* Bottom nav bar strictly aligned to physical keys 4..8 (CP0_keys.md) */
     gfx_fill_rect(fb, 0, 142, SCREEN_W, 28, COL_HEADER);
-    const char *labels[5] = {"4:I2C", "5:SPI", "6:UART", "7:PWR", "8:EXIT"};
+    const char *labels[5] = {"4:PWR", "5:GPIO", "6:I2C", "7:SPI", "8:UART"};
     for (int i = 0; i < 5; ++i) {
         bool sel = (i == active_tab);
-        uint16_t fg = sel ? COL_ACCENT : (i == 4 ? COL_WARN : COL_TEXT);
+        uint16_t fg = sel ? COL_ACCENT : COL_TEXT;
         if (sel) {
-            gfx_fill_rect(fb, NAV_CENTER_X[i] - 24, 145, 48, 16, COL_PANEL);
-            gfx_draw_rect(fb, NAV_CENTER_X[i] - 24, 145, 48, 16, COL_ACCENT);
+            gfx_fill_rect(fb, NAV_CENTER_X[i] - 25, 145, 50, 16, COL_PANEL);
+            gfx_draw_rect(fb, NAV_CENTER_X[i] - 25, 145, 50, 16, COL_ACCENT);
         }
         gfx_draw_text_centered(fb, NAV_CENTER_X[i], 150, labels[i], fg, 1);
-        /* Vertical pointer line down toward physical key */
         gfx_fill_rect(fb, NAV_CENTER_X[i], 163, 2, 6, sel ? COL_ACCENT : COL_MUTED);
     }
 
     fb_flush(fb);
 }
 
-static void run_tab_probe(int tab, ReportBuf *rep, const FbDisplay *fb) {
+static void run_tab_probe(int tab, ReportBuf *rep, const FbDisplay *fb, TestState *st) {
     switch (tab) {
-        case 0: probe_i2c(rep); break;
-        case 1: probe_spi(rep); break;
-        case 2: probe_uart(rep); break;
-        case 3: probe_power_sys(rep, fb); break;
+        case 0: probe_power_usb(rep, fb, st); break;
+        case 1: probe_gpio(rep, st); break;
+        case 2: probe_i2c(rep, st); break;
+        case 3: probe_spi(rep, st); break;
+        case 4: probe_uart(rep, st); break;
         default: break;
+    }
+}
+
+static void handle_tab_action(int tab, uint16_t key, TestState *st) {
+    st->status_msg[0] = '\0';
+
+    if (tab == 0) {
+        if (key == KEY_1) {
+            int nv = 0;
+            int rc = toggle_led_brightness("ext_5v_out", &nv);
+            if (rc == 0) {
+                set_status(st, nv ? COL_OK : COL_WARN, "ext_5v_out set -> %s", nv ? "ON" : "OFF");
+            } else {
+                set_status(st, COL_ERR, "ext_5v_out err: %s", strerror(-rc));
+            }
+        } else if (key == KEY_2) {
+            /* Release GPIO23/26 before switching mux to USB */
+            gpio_release_idx(st, 1);
+            gpio_release_idx(st, 2);
+            int nv = 0;
+            int rc = toggle_led_brightness("ext_usb_gpio_fun", &nv);
+            if (rc == 0) {
+                set_status(st, COL_ACCENT, "Mux -> %s (wait USB enum)", nv ? "USB" : "GPIO");
+                if (nv) usleep(350000);
+            } else {
+                set_status(st, COL_ERR, "ext_usb_gpio_fun err: %s", strerror(-rc));
+            }
+        }
+    } else if (tab == 1) {
+        if (key == KEY_1 || key == KEY_2 || key == KEY_3) {
+            int idx = (key == KEY_1) ? 0 : ((key == KEY_2) ? 1 : 2);
+            int rc = gpio_toggle_output(st, idx);
+            if (rc == 0) {
+                set_status(st, COL_OK, "GPIO%u OUT -> %s",
+                           HAT_GPIO_PINS[idx], st->gpio_drive_val[idx] ? "HIGH" : "LOW");
+            } else {
+                set_status(st, COL_ERR, "GPIO%u err: %s", HAT_GPIO_PINS[idx], strerror(-rc));
+            }
+        } else if (key == KEY_ENTER || key == KEY_SPACE) {
+            gpio_release_all(st);
+            set_status(st, COL_TEXT, "Released G22/23/26 to INPUT");
+        }
+    } else if (tab == 2) {
+        if (key == KEY_1) {
+            st->i2c_mode = st->i2c_mode ? 0 : 1;
+        }
+    } else if (tab == 3) {
+        if (key == KEY_1) {
+            st->spi_mode = (st->spi_mode + 1) % 4;
+        } else if (key == KEY_2) {
+            st->spi_speed_idx = (st->spi_speed_idx + 1) % SPI_SPEED_COUNT;
+        }
+    } else if (tab == 4) {
+        if (key == KEY_1) {
+            st->uart_baud_idx = (st->uart_baud_idx + 1) % UART_BAUD_COUNT;
+            st->uart_passive_only = false;
+        } else if (key == KEY_2) {
+            st->uart_passive_only = true;
+        } else if (key == KEY_ENTER || key == KEY_SPACE) {
+            st->uart_passive_only = false;
+        }
     }
 }
 
@@ -594,10 +1062,15 @@ int main(void) {
         return 1;
     }
 
+    TestState st;
+    memset(&st, 0, sizeof(st));
+    for (int i = 0; i < 3; ++i) st.gpio_fd[i] = -1;
+    st.spi_speed_idx = 1; /* 1 MHz default */
+
     int kbd_fd = open_keyboard_fd();
     int active_tab = 0;
     ReportBuf rep;
-    run_tab_probe(active_tab, &rep, &fb);
+    run_tab_probe(active_tab, &rep, &fb, &st);
     render_ui(&fb, active_tab, &rep);
 
     while (!g_quit) {
@@ -611,34 +1084,30 @@ int main(void) {
 
         struct input_event ev;
         while (read(kbd_fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
-            if (ev.type != EV_KEY || ev.value == 0) continue; /* press or repeat */
+            if (ev.type != EV_KEY || ev.value == 0) continue;
             bool need_probe = false;
             bool need_redraw = false;
 
             switch (ev.code) {
                 case KEY_ESC:
-                case KEY_8:
                     g_quit = 1;
                     break;
-                case KEY_4:
-                    active_tab = 0; need_probe = true;
-                    break;
-                case KEY_5:
-                    active_tab = 1; need_probe = true;
-                    break;
-                case KEY_6:
-                    active_tab = 2; need_probe = true;
-                    break;
-                case KEY_7:
-                    active_tab = 3; need_probe = true;
-                    break;
+                case KEY_4: active_tab = 0; st.status_msg[0] = '\0'; need_probe = true; break;
+                case KEY_5: active_tab = 1; st.status_msg[0] = '\0'; need_probe = true; break;
+                case KEY_6: active_tab = 2; st.status_msg[0] = '\0'; need_probe = true; break;
+                case KEY_7: active_tab = 3; st.status_msg[0] = '\0'; need_probe = true; break;
+                case KEY_8: active_tab = 4; st.status_msg[0] = '\0'; need_probe = true; break;
                 case KEY_LEFT:
                 case KEY_Z:
-                    active_tab = (active_tab + 3) % 4; need_probe = true;
+                    active_tab = (active_tab + 4) % 5;
+                    st.status_msg[0] = '\0';
+                    need_probe = true;
                     break;
                 case KEY_RIGHT:
                 case KEY_C:
-                    active_tab = (active_tab + 1) % 4; need_probe = true;
+                    active_tab = (active_tab + 1) % 5;
+                    st.status_msg[0] = '\0';
+                    need_probe = true;
                     break;
                 case KEY_UP:
                 case KEY_F:
@@ -648,8 +1117,12 @@ int main(void) {
                 case KEY_X:
                     if (rep.scroll + 9 < rep.count) { rep.scroll++; need_redraw = true; }
                     break;
+                case KEY_1:
+                case KEY_2:
+                case KEY_3:
                 case KEY_ENTER:
                 case KEY_SPACE:
+                    handle_tab_action(active_tab, ev.code, &st);
                     need_probe = true;
                     break;
                 default:
@@ -658,7 +1131,7 @@ int main(void) {
 
             if (g_quit) break;
             if (need_probe) {
-                run_tab_probe(active_tab, &rep, &fb);
+                run_tab_probe(active_tab, &rep, &fb, &st);
                 render_ui(&fb, active_tab, &rep);
             } else if (need_redraw) {
                 render_ui(&fb, active_tab, &rep);
@@ -666,7 +1139,7 @@ int main(void) {
         }
     }
 
-    /* Clear screen nicely on exit */
+    gpio_release_all(&st);
     gfx_fill_rect(&fb, 0, 0, SCREEN_W, SCREEN_H, 0);
     fb_flush(&fb);
     if (kbd_fd >= 0) close(kbd_fd);

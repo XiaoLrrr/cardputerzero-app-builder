@@ -6,11 +6,16 @@ install -m 755 cp0-ext-test "${STAGE}${APP_INSTALL_DIR}/cp0-ext-test"
 cat > "${STAGE}${INSTALL_PREFIX}/bin/run-cp0-ext-test" <<EOF
 #!/bin/sh
 set -eu
-if [ -z "\${LV_LINUX_FBDEV_DEVICE:-}" ] && [ -r /proc/fb ]; then
-    FB_NODE="\$(awk '/fb_st7789v/ {print "/dev/fb" \$1; exit}' /proc/fb)"
-    if [ -n "\${FB_NODE}" ] && [ -e "\${FB_NODE}" ]; then
-        export LV_LINUX_FBDEV_DEVICE="\${FB_NODE}"
-        export FBDEV="\${FB_NODE}"
+if [ -z "\${LV_LINUX_FBDEV_DEVICE:-}" ]; then
+    if [ -e /dev/fb_lcd ]; then
+        export LV_LINUX_FBDEV_DEVICE="/dev/fb_lcd"
+        export FBDEV="/dev/fb_lcd"
+    elif [ -r /proc/fb ]; then
+        FB_NODE="\$(awk '/panel-mipi|fb_st7789v/ {print "/dev/fb" \$1; exit}' /proc/fb)"
+        if [ -n "\${FB_NODE}" ] && [ -e "\${FB_NODE}" ]; then
+            export LV_LINUX_FBDEV_DEVICE="\${FB_NODE}"
+            export FBDEV="\${FB_NODE}"
+        fi
     fi
 fi
 exec "${APP_INSTALL_DIR}/cp0-ext-test" "\$@"
