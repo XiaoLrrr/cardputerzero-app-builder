@@ -1,0 +1,8 @@
+work/
+out/
+dist/
+.cache/
+__pycache__/
+*.pyc
+*.deb
+.DS_Store
